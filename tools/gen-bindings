@@ -1,0 +1,73 @@
+#!/usr/bin/env bash
+# Regenerate every apigen-produced binding from the c-toxcore headers and
+# test them. Run after changing apigen or the c-toxcore public headers.
+#
+# Pass --rev REV to read the headers from that c-toxcore commit. The tests
+# still build against the checkout.
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" &>/dev/null && pwd)"
+HSAPIGEN_DIR="$(dirname "$SCRIPT_DIR")"
+WORKSPACE_DIR="$(dirname "$HSAPIGEN_DIR")"
+
+set -eux
+
+cd "$WORKSPACE_DIR"
+
+TOXCORE=c-toxcore
+if [ "${1-}" = --rev ]; then
+  TOXCORE="$(mktemp -d)"
+  trap 'rm -rf "$TOXCORE"' EXIT
+  git -C c-toxcore archive "$2" toxcore toxav toxencryptsave | tar -x -C "$TOXCORE"
+fi
+
+HEADERS=(
+  "$TOXCORE/toxcore/tox.h"
+  "$TOXCORE/toxcore/tox_attributes.h"
+  "$TOXCORE/toxcore/tox_event.h"
+  "$TOXCORE/toxcore/tox_events.h"
+  "$TOXCORE/toxcore/tox_log_level.h"
+  "$TOXCORE/toxcore/tox_options.h"
+  "$TOXCORE/toxav/toxav.h"
+  "$TOXCORE/toxencryptsave/toxencryptsave.h"
+)
+
+bazel build //hs-apigen/tools:apigen
+
+bazel-bin/hs-apigen/tools/apigen \
+  --rs-out rs-toxcore-c/toxcore/src/core/generated \
+  --py-out py_toxcore_c/pytox \
+  --jvm-out jvm-toxcore-c \
+  --dart-out btox/packages/toxcore/lib \
+  --cpp-out cpp-toxcore-c \
+  --go-out go-toxcore-c \
+  --context "$TOXCORE/toxcore/tox_private.h" \
+  "${HEADERS[@]}"
+
+# Only the Haskell tests run Tox without sockets or a clock.
+bazel-bin/hs-apigen/tools/apigen \
+  --hs-out hs-toxcore-c/src \
+  --context "$TOXCORE/toxcore/tox_private.h" \
+  "${HEADERS[@]}" \
+  "$TOXCORE/toxcore/tox_machine.h"
+
+# Format generated Rust output because //rs-toxcore-c:rustfmt checks formatting.
+bazel run @rules_rust//tools/upstream_wrapper:rustfmt -- --edition 2024 \
+  "$WORKSPACE_DIR"/rs-toxcore-c/toxcore/src/core/generated/*.rs
+
+# Format generated C++ output using cpp-toxcore-c's clang-format style.
+# We run it twice because it only wraps some long comments once the rest is
+# formatted.
+clang-format -i cpp-toxcore-c/include/tox/generated/*.hpp cpp-toxcore-c/src/generated/*
+clang-format -i cpp-toxcore-c/include/tox/generated/*.hpp cpp-toxcore-c/src/generated/*
+
+# Format generated Go output with gofmt.
+gofmt -w go-toxcore-c
+
+bazel test \
+  //hs-apigen/... \
+  //hs-toxcore-c/... \
+  //go-toxcore-c/... \
+  //cpp-toxcore-c/... \
+  //rs-toxcore-c/... \
+  //py_toxcore_c/... \
+  //jvm-toxcore-c/...
